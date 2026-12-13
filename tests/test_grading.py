@@ -2464,6 +2464,85 @@ class TestGUIAndSettings(unittest.TestCase):
             elif SETTINGS_FILE.exists():
                 SETTINGS_FILE.unlink()
 
+    def test_fetch_assigned_submissions_paginates_moodle45_html_escaped_amp_and_ellipsis(self) -> None:
+        """Verify fetch_assigned_submissions follows Moodle 4.5 &amp;page=N links and ellipsis pagination."""
+        session = MagicMock()
+        client = LMUMoodleClient(session=session)
+        client.sesskey = "sess_xyz"
+        client.userid = "9876"
+        client.fullname = "Paskal Tutor"
+
+        def _make_page_html(uid: str, name: str, marker: str, with_paging: bool = False) -> str:
+            paging_html = ""
+            if with_paging:
+                # Moodle 4.5 core/paging_bar.mustache HTML-escapes & as &amp; and uses ellipsis for large page counts
+                paging_html = """
+                <nav aria-label="Seite" class="pagination pagination-centered justify-content-center">
+                    <ul class="mt-1 pagination flex-wrap justify-content-center" data-page-size="100">
+                        <li class="page-item active" data-page-number="1">
+                            <a href="#" class="page-link" aria-current="page"><span>1</span></a>
+                        </li>
+                        <li class="page-item" data-page-number="2">
+                            <a href="https://moodle.lmu.de/mod/assign/view.php?action=grading&amp;id=2672327&amp;page=1" class="page-link"><span>2</span></a>
+                        </li>
+                        <li class="page-item" data-page-number="3">
+                            <a href="https://moodle.lmu.de/mod/assign/view.php?page=2&amp;action=grading&amp;id=2672327" class="page-link"><span>3</span></a>
+                        </li>
+                        <li class="page-item disabled" data-page-number="5">
+                            <span class="page-link">&hellip;</span>
+                        </li>
+                        <li class="page-item" data-page-number="5">
+                            <a href="https://moodle.lmu.de/mod/assign/view.php?action=grading&amp;id=2672327&amp;page=4" class="page-link"><span>5</span></a>
+                        </li>
+                    </ul>
+                </nav>
+                """
+            return f"""
+            <html>
+            <head><style>.path-mod-assign .gradingtable {{ width: 100%; }}</style></head>
+            <body>
+            <table class="unrelated-header-table"><tr><td>Header</td></tr></table>
+            <div class="box py-3 boxaligncenter gradingtable position-relative">
+                <table class="flexible table table-striped generaltable" id="submissions">
+                    <thead>
+                        <tr>
+                            <th class="header c0 fullname">Vorname / Nachname</th>
+                            <th class="header c1 allocatedmarker">Bewerter</th>
+                            <th class="header c2">Dateiabgaben</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <tr class="user{uid} r0">
+                            <td class="c0"><a href="https://moodle.lmu.de/user/view.php?id={uid}&amp;course=48957">{name}</a></td>
+                            <td class="c1 allocatedmarker">{marker}</td>
+                            <td class="c2"><a href="https://moodle.lmu.de/pluginfile.php/99/assignsubmission_file/submission_files/{uid}/abgabe.pdf">abgabe.pdf</a></td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            {paging_html}
+            </body>
+            </html>
+            """
+
+        pages = [
+            MagicMock(ok=True, text=_make_page_html("101", "Anna Albers", "Paskal Tutor", with_paging=True)),
+            MagicMock(ok=True, text=_make_page_html("102", "Bernd Bauer", "Other Tutor")),
+            MagicMock(ok=True, text=_make_page_html("103", "Clara Cramer", "Paskal Tutor")),
+            MagicMock(ok=True, text=_make_page_html("104", "David Danner", "Paskal Tutor")),
+            MagicMock(ok=True, text=_make_page_html("105", "Eva Engel", "Paskal Tutor")),
+        ]
+        session.get.side_effect = pages
+
+        assigned = client.fetch_assigned_submissions(2672327)
+        self.assertEqual(session.get.call_count, 5)
+        self.assertEqual([r.userid for r in assigned], ["101", "103", "104", "105"])
+        self.assertEqual(len(client.last_all_rows), 5)
+        # Verify page=1..4 (including ellipsis-hidden page=3) were all requested
+        called_urls = [c.args[0] for c in session.get.call_args_list]
+        for p in (1, 2, 3, 4):
+            self.assertTrue(any(f"page={p}" in u for u in called_urls), f"Missing page={p} in {called_urls}")
+
 
 if __name__ == "__main__":
     unittest.main()

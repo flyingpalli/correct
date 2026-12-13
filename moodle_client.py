@@ -478,6 +478,47 @@ class LMUMoodleClient:
                     return int(match.group(1))
         return None
 
+    @staticmethod
+    def _extract_grading_page_numbers(html_text: str) -> List[int]:
+        """Extract all remaining 0-based Moodle grading table page numbers (1..max_page) from page 1 HTML.
+
+        Handles HTML-escaped '&amp;page=N' links from Moodle's core/paging_bar template,
+        both parameter orders (action=grading before or after page=N), data-page-number attributes,
+        and ellipsis-truncated pagination bars (by filling 1..max_page).
+        """
+        found_pages: set[int] = set()
+
+        for m in re.finditer(
+            r'href="[^"]*?action=grading[^"]*?(?:[?&]|&amp;)page=(\d+)'
+            r'|href="[^"]*?(?:[?&]|&amp;)page=(\d+)[^"]*?action=grading',
+            html_text,
+        ):
+            for g in m.groups():
+                if g is not None:
+                    pnum = int(g)
+                    if pnum > 0:
+                        found_pages.add(pnum)
+
+        for nav_match in re.finditer(
+            r'class="[^"]*(?:paging|pagination)[^"]*".*?</(?:div|nav|ul)>',
+            html_text,
+            re.DOTALL,
+        ):
+            nav_html = nav_match.group(0)
+            for pm in re.finditer(r"(?:[?&]|&amp;)page=(\d+)", nav_html):
+                pnum = int(pm.group(1))
+                if pnum > 0:
+                    found_pages.add(pnum)
+            for dpn in re.finditer(r'data-page-number="(\d+)"', nav_html):
+                pnum = int(dpn.group(1)) - 1
+                if pnum > 0:
+                    found_pages.add(pnum)
+
+        if not found_pages:
+            return []
+        max_page = max(found_pages)
+        return list(range(1, max_page + 1))
+
     def fetch_assigned_submissions(
         self,
         cmid: int,
@@ -493,41 +534,25 @@ class LMUMoodleClient:
         self._report_progress("Fetching Moodle grading table (page 1)...")
         resp = self.session.get(grading_url, verify=self.verify_tls, timeout=30)
         resp.raise_for_status()
-        self._extract_user_context(resp.text)
+        page_html = self._clear_sticky_grading_filters_if_needed(
+            grading_url, resp.text, ensure_quickgrade=False
+        )
+        self._extract_user_context(page_html)
 
         target_name = (marker_query or self.fullname or "").strip()
         target_userid = (self.userid or "").strip()
 
-        all_rows = self.parse_grading_table_html(resp.text)
+        all_rows = self.parse_grading_table_html(page_html)
 
-        # Extract pagination page numbers without re-parsing the full HTML DOM
-        page_nums = sorted(
-            {
-                int(m.group(1))
-                for m in re.finditer(
-                    r'href="[^"]*?action=grading[^"]*?[?&]page=(\d+)|href="[^"]*?[?&]page=(\d+)[^"]*?action=grading',
-                    resp.text,
-                )
-                for g in m.groups()
-                if g is not None and int(g) > 0
-            }
-        )
-        if not page_nums:
-            for nav_match in re.finditer(
-                r'class="[^"]*(?:paging|pagination)[^"]*".*?</(?:div|nav|ul)>',
-                resp.text,
-                re.DOTALL,
-            ):
-                for pm in re.finditer(r"[?&]page=(\d+)", nav_match.group(0)):
-                    pnum = int(pm.group(1))
-                    if pnum > 0 and pnum not in page_nums:
-                        page_nums.append(pnum)
-
+        page_nums = self._extract_grading_page_numbers(page_html)
         for idx, page_num in enumerate(page_nums, start=2):
             self._report_progress(
                 f"Fetching Moodle grading table (page {idx}/{len(page_nums) + 1})..."
             )
-            p_url = f"{grading_url}&page={page_num}"
+            p_url = (
+                f"{self.base_url}/mod/assign/view.php"
+                f"?id={cmid}&action=grading&perpage=100&page={page_num}"
+            )
             p_resp = self.session.get(p_url, verify=self.verify_tls, timeout=30)
             p_resp.raise_for_status()
             all_rows.extend(self.parse_grading_table_html(p_resp.text))
@@ -745,15 +770,23 @@ class LMUMoodleClient:
         """Parse all student rows from Moodle's mod_assign grading table HTML."""
         # Slice to the gradingtable <table ...>...</table> block if present to speed up BeautifulSoup on iPad
         table_html = html
-        gt_pos = html.find("gradingtable")
-        if gt_pos != -1:
-            t_start = html.rfind("<table", 0, gt_pos)
-            t_end = html.find("</table>", gt_pos)
-            if t_start != -1 and t_end != -1:
+        t_match = re.search(
+            r'<table\b[^>]*\bid=["\']submissions["\']', html, re.IGNORECASE
+        ) or re.search(
+            r'<table\b[^>]*\bclass=["\'][^"\']*(?:gradingtable|generaltable|flexible)',
+            html,
+            re.IGNORECASE,
+        )
+        if t_match:
+            t_start = t_match.start()
+            t_end = html.find("</table>", t_start)
+            if t_end != -1:
                 table_html = html[t_start : t_end + 8]
 
         soup = BeautifulSoup(table_html, "html.parser")
-        table = soup.find("table", class_=re.compile(r"gradingtable|generaltable|flexible"))
+        table = soup.find("table", {"id": "submissions"}) or soup.find(
+            "table", class_=re.compile(r"gradingtable|generaltable|flexible")
+        )
         if not table:
             return []
 
@@ -1659,19 +1692,10 @@ class LMUMoodleClient:
                     )
                     for r in self.parse_grading_table_html(page_html):
                         _add_or_merge(r)
-                    page_nums = sorted(
-                        {
-                            int(m.group(1) or m.group(2))
-                            for m in re.finditer(
-                                r'href="[^"]*?action=grading[^"]*?[?&]page=(\d+)|href="[^"]*?[?&]page=(\d+)[^"]*?action=grading',
-                                page_html,
-                            )
-                            if (m.group(1) or m.group(2)) and int(m.group(1) or m.group(2)) > 0
-                        }
-                    )
+                    page_nums = self._extract_grading_page_numbers(page_html)
                     for pnum in page_nums:
                         p_resp = self.session.get(
-                            f"{unfiltered_url}&page={pnum}",
+                            f"{self.base_url}/mod/assign/view.php?id={cmid}&action=grading&perpage=100&page={pnum}",
                             verify=self.verify_tls,
                             timeout=30,
                         )
